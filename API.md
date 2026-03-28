@@ -1,4 +1,3 @@
-
 # API Reference
 
 Base URL (local): `http://localhost:8080`
