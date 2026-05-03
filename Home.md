@@ -6,8 +6,32 @@ DocVault is a **self-hosted document repository** with full-text and semantic se
 
 ---
 
+## Why DocVault?
+
+Most document storage solutions make you choose between convenience and control:
+
+- **Cloud drives** (Google Drive, OneDrive) index filenames, not content — and your data lives on someone else's server.
+- **Enterprise search tools** (Elasticsearch, Algolia) require significant infrastructure and expertise to run.
+- **Local folders** are fast but offer no search, no access control, and no way to ask "what does this document say about X?"
+
+DocVault is a single deployable unit that gives a team or individual:
+
+| Need | DocVault answer |
+|---|---|
+| Find documents by what they *say*, not just their name | Hybrid full-text + vector semantic search |
+| Ask questions in plain language | RAG pipeline (question answering against your own library) |
+| Handle scanned PDFs and images | Background OCR via Tesseract |
+| Keep data private and on-premises | Fully self-hosted; no external AI dependency required |
+| Control who sees what | Role-based access (Admin / User / Guest) |
+| Upload and move on | Async background indexing — no waiting for OCR or embedding |
+
+It is intentionally a **monolith** — one `docker compose up` starts everything. No Kubernetes, no separate search cluster, no message broker required.
+
+---
+
 ## Table of Contents
 
+- [Why DocVault?](#why-docvault)
 - [Getting Started](#getting-started)
 - [Features](#features)
 - [Technology Stack](#technology-stack)
@@ -15,6 +39,7 @@ DocVault is a **self-hosted document repository** with full-text and semantic se
 - [API Reference](#api-reference)
 - [Architecture](#architecture)
 - [Document Lifecycle](#document-lifecycle)
+- [Background Job Queue](#background-job-queue)
 - [Search Strategy](#search-strategy)
 - [Question Answering (RAG)](#question-answering-rag)
 - [Realtime Status Updates](#realtime-status-updates)
@@ -23,6 +48,7 @@ DocVault is a **self-hosted document repository** with full-text and semantic se
 - [Pluggable Implementations](#pluggable-implementations)
 - [Configuration Reference](#configuration-reference)
 - [Health Checks](#health-checks)
+- [Design Decisions](#design-decisions)
 - [Project Structure](#project-structure)
 - [Deployment](#deployment)
 
@@ -413,9 +439,11 @@ dotnet ef database update \
 ## Features
 
 - **Upload & store** — multipart file upload with SHA-256 deduplication; supports PDF, DOCX, Markdown, plain text, and images
-- **Background indexing** — an async `BackgroundService` worker extracts text, runs OCR on images, and generates vector embeddings; crash-safe with startup recovery
-- **Semantic search** — pgvector cosine similarity search when Ollama is available; automatically falls back to PostgreSQL full-text (`tsvector`) or in-memory keyword search
-- **AI question answering** — RAG pipeline over your documents: retrieves relevant chunks, scores them with a hybrid semantic + lexical approach, and sends them to an LLM for a grounded answer with citations
+- **Background indexing** — an async `BackgroundService` worker extracts text, runs OCR on images, chunks the content into overlapping windows, and generates a vector embedding per chunk; the queue entry is written **atomically in the same database transaction** as the import job (transactional queue pattern), so a process crash can never leave a job without a queue entry; crash recovery on startup re-enqueues any `InProgress` jobs
+- **Chunk-level vector indexing** — document text is split into 400-word overlapping chunks (80-word overlap); each chunk is independently embedded and stored in the `DocumentChunks` table with an HNSW index — enabling precise retrieval from long documents where a single document-level embedding would dilute the signal
+- **Semantic search** — pgvector cosine similarity search when Ollama is available; automatically falls back to PostgreSQL full-text (`tsvector`) or in-memory keyword search; results never load the full document text, using lightweight DTO projection instead
+- **Search result caching** — repeated queries for the same query, page, and user are served from a short-lived in-memory cache (2-minute TTL), avoiding redundant embedding calls and vector database round-trips
+- **AI question answering** — RAG pipeline over your documents: retrieves pre-indexed chunks from the `DocumentChunks` table at query time (no re-chunking overhead), sends the most relevant context to an LLM, and **streams the answer token-by-token** via SSE for immediate perceived response; scoped to a single document or your entire library
 - **Realtime status** — Server-Sent Events (SSE) stream per document so the UI updates live as indexing progresses
 - **Role-based access** — `Admin`, `User`, and `Guest` (ephemeral 24 h) roles with JWT + httpOnly cookie refresh
 - **User profiles** — display name editing, password change, and admin-level password reset
@@ -567,6 +595,7 @@ Interactive documentation: **Scalar UI** at `/scalar/v1` · **Swagger UI** at `/
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `POST` | `/qa/ask` | Authenticated | RAG-based question answering. Body: `{ question, documentId? }`. Returns a generated answer and up to three citations (document title, excerpt, score). Optionally scoped to a single document. |
+| `POST` | `/qa/ask/stream` | Authenticated | Streaming variant of `/qa/ask`. Returns `text/event-stream`. Each SSE event carries a token delta (`data: "token"\n\n`); the stream ends with `data: [DONE]\n\n`. Ideal for rendering the answer incrementally as it is generated. |
 
 ### Tags
 
@@ -657,21 +686,51 @@ POST /documents
        ├─ IFileStorage.StoreAsync()
        ├─ Document created  (Status: Imported)
        ├─ ImportJob created (Status: Pending)
-       └─ IWorkQueue.EnqueueAsync()
+       └─ ExecuteInTransactionAsync ──────────────────────────┐
+            ├─ IDocumentRepository.AddAsync(document)          │ single
+            ├─ IImportJobRepository.AddAsync(job)              │ DB tx
+            └─ IIndexingQueueRepository.AddAsync(workItem)     │ (atomic)
+                                                 ─────────────┘
 
 BackgroundService → IndexingWorker
-  ├─ On startup: recover all Pending / InProgress jobs from DB
+  ├─ On startup: recover InProgress jobs only (queue row was consumed before crash)
   └─ Per work item:
        ├─ ImportJob → InProgress
        ├─ IngestionPipeline:
        │    ├─ FileReadStage      — read bytes from IFileStorage
        │    ├─ TextExtractStage   — PDF / DOCX / Markdown / OCR / plain text
-       │    ├─ EmbeddingStage     — float[] via IEmbeddingProvider
-       │    └─ IndexStage         — persist text + embedding to DB
-       ├─ Document.AttachText() + Document.MarkIndexed()
+       │    ├─ ChunkingStage      — split text into 400-word overlapping windows (ITextChunker)
+       │    ├─ EmbeddingStage     — float[] per chunk via IEmbeddingProvider
+       │    └─ IndexStage         — extensible hook (no-op by default; override for external indexes)
+       ├─ DocumentChunks persisted via IDocumentChunkRepository (replace-on-reindex)
+       ├─ Document.AttachText() + Document.AttachEmbedding() + Document.MarkIndexed()
        ├─ ImportJob → Completed
        └─ IDocumentStatusBroadcaster.Publish() → SSE clients notified
 ```
+
+---
+
+## Background Job Queue
+
+DocVault uses a **transactional database queue** to guarantee that indexing work is never lost, even if the process crashes immediately after a document upload.
+
+The `IndexingQueueEntry` row is written **inside the same database transaction** as `Document` and `ImportJob` — via `IIndexingQueueRepository.AddAsync()`. If the transaction rolls back for any reason, all three rows are rolled back together. There is no window where a job exists without a corresponding queue entry.
+
+```
+BEGIN TRANSACTION
+  INSERT Documents
+  INSERT ImportJobs
+  INSERT IndexingQueue   ← committed atomically with the business rows
+COMMIT
+```
+
+**Crash recovery:** `IndexingWorker` only recovers `InProgress` jobs on startup (their queue row was consumed before the crash). `Pending` jobs always have a durable queue row and are picked up normally — no special recovery needed.
+
+**Scaling:** two implementations are wired automatically by DI:
+- Dev / in-memory: `ChannelIndexingQueueRepository` → delegates to `IWorkQueue<T>.Enqueue()` (no DB row)
+- Production / PostgreSQL: `EfIndexingQueueRepository` → stages on the shared `DbContext`; `PostgresWorkQueue` uses `SELECT … FOR UPDATE SKIP LOCKED` for safe multi-instance dequeue
+
+**Future — Kafka:** when fan-out, event replay, or microservice decomposition is needed, the `IndexingQueue` table can become a true outbox table with a relay process publishing to Kafka. See [`docs/background-queue.md`](docs/background-queue.md) for the full migration path.
 
 ---
 
@@ -681,11 +740,40 @@ Search uses a chain-of-responsibility pattern. The first strategy whose `CanHand
 
 | Strategy | Activated when | Method |
 |---|---|---|
-| `PgvectorSearchStrategy` | PostgreSQL + embedding available | Cosine similarity `<=>` via pgvector HNSW index |
+| `HybridSearchStrategy` | PostgreSQL + embedding + text terms present | ANN prefetch on `DocumentChunks` (HNSW index) fused with `tsvector` FTS via Reciprocal Rank Fusion (RRF, K=60); best chunk per document via `DISTINCT ON` |
+| `PgvectorSearchStrategy` | PostgreSQL + embedding available (no text terms) | ANN prefetch on `DocumentChunks` (HNSW index); best chunk per document via `DISTINCT ON` |
 | `PostgresSearchStrategy` | PostgreSQL, no embedding | `tsvector` full-text with `ts_rank` |
 | `InMemorySearchStrategy` | In-memory DB (tests) | LINQ `Contains` keyword match |
 
+`SearchDocumentsHandler` exposes the active strategy as a `SearchMode` enum value (`Semantic`, `Keyword`, or `Hybrid`) in the response.
+
 If Ollama is unreachable when a search query arrives, `IEmbeddingProvider` throws and `SearchDocumentsHandler` catches it — setting `queryVector = null` and falling through to the next strategy automatically.
+
+### Chunk-level indexing
+
+The `DocumentChunks` table stores one embedding per text window instead of one per document. Each chunk carries its `StartChar`/`EndChar` offsets back into the original extracted text so matched passages can be surfaced verbatim. The `DocumentChunks.Embedding` column has an HNSW index (`vector_cosine_ops`).
+
+### HNSW-safe query pattern
+
+Both vector strategies use an **ANN-prefetch + `DISTINCT ON`** pattern to ensure the HNSW index is used:
+
+1. **`vec_candidates` CTE** — `ORDER BY "Embedding" <=> @embedding LIMIT n` with no JOINs or WHERE clauses — this is the only form that engages the HNSW index.
+2. **`vec_best` CTE** — JOIN ownership filter, then `DISTINCT ON ("DocumentId") ORDER BY "DocumentId", distance` to pick the single closest chunk per document.
+3. **Final SELECT** — JOIN back to `Documents` to retrieve metadata.
+
+Adding any WHERE or JOIN to the CTE that drives the `ORDER BY <=>` prevents the planner from using the index. The strategies over-fetch (`AnnPrefetch = CandidateLimit × 5 = 250`) to compensate for rows discarded by ownership filtering after the ANN pass.
+
+### Hybrid search
+
+`HybridSearchStrategy` fuses chunk-level vector similarity and PostgreSQL full-text search rankings using **Reciprocal Rank Fusion (RRF, K=60)**. It collects the top-250 ANN vector candidates (best chunk per document via `DISTINCT ON`) and the top-50 FTS candidates, then scores each document as `rrf = 1/(60 + vec_rank) + 1/(60 + fts_rank)`. Documents that appear in only one list still receive a partial score.
+
+### Search result caching
+
+`SearchDocumentsHandler` checks `ISearchResultCache` before generating an embedding or hitting the database. The cache key is `search:{userId}:{normalizedQuery}:{page}:{size}` with a 2-minute TTL. The in-memory `MemorySearchCache` implementation uses `IMemoryCache` with a configurable entry cap. In integration tests, a `NoOpSearchResultCache` is injected to prevent stale results across test classes.
+
+### Search DTO projection
+
+Search results never load `Document.Text` (which can be several megabytes for large files). The `DocumentSearchSummary` DTO carries only `Id`, `Title`, `FileName`, and `Tags`. The 120-character snippet shown in results comes from the matched chunk text retrieved by the vector search, not the full document body.
 
 ---
 
@@ -693,18 +781,19 @@ If Ollama is unreachable when a search query arrives, `IEmbeddingProvider` throw
 
 The QA pipeline in `AskQuestionHandler`:
 
-1. **Retrieve** — runs a semantic search for the question across the document library (optionally scoped to a single document by ID)
-2. **Chunk** — splits retrieved document text into 700-character windows with 120-character overlap
-3. **Score** — hybrid scoring: **70 % semantic similarity** (cosine distance of the chunk embedding vs. the question embedding) + **30 % lexical overlap** (term frequency matching)
-4. **Generate** — sends the top-scoring chunks as context to the LLM with a strict system prompt: answer only from the provided context, never hallucinate, cite your sources
-5. **Respond** — returns the generated answer plus up to three citation objects (document title, text excerpt, relevance score)
+1. **Retrieve** — runs a semantic search for the question across the document library (optionally scoped to a single document by ID), respecting ownership rules
+2. **Context** — uses the pre-indexed `MatchedChunkText` from the `DocumentChunks` table already returned by the vector search — **no re-chunking at query time**
+3. **Generate** — sends the top-scoring chunks as context to the LLM with a strict system prompt: answer only from the provided context, never hallucinate, cite your sources
+4. **Respond** — two modes:
+   - **Blocking** (`POST /qa/ask`) — waits for the full answer then returns it with up to three citation objects (document title, excerpt, relevance score)
+   - **Streaming** (`POST /qa/ask/stream`) — yields the answer token-by-token over SSE (`text/event-stream`) for immediate perceived response; ends with `data: [DONE]\n\n`
 
 **Implementations:**
 
 | Service | Description |
 |---|---|
-| `OpenAiQuestionAnsweringService` | Calls any OpenAI-compatible chat/completions endpoint (defaults to local Ollama `llama3.1`) |
-| `FallbackQuestionAnsweringService` | Extractive fallback — returns the top-scored chunk directly as the answer when no LLM is configured |
+| `OpenAiQuestionAnsweringService` | Calls any OpenAI-compatible chat/completions endpoint (defaults to local Ollama `llama3.1`); supports both blocking (`AnswerAsync`) and streaming (`AnswerStreamAsync`) with a configurable timeout (default 120 s) |
+| `FallbackQuestionAnsweringService` | Extractive fallback — returns the top-scored chunk directly as the answer when no LLM is configured; streaming mode yields the single answer in one event |
 
 ---
 
@@ -794,6 +883,10 @@ All settings can be overridden via environment variables using the standard `__`
 | `Ollama:Dimensions` | `768` | Embedding vector dimensions. |
 | `OpenAi:ApiKey` | — | API key for the QA / LLM endpoint. |
 | `OpenAi:BaseUrl` | `http://localhost:11434/v1` | LLM endpoint base URL. |
+| `OpenAi:TimeoutSeconds` | `120` | Timeout for LLM requests (blocking and streaming). |
+| `SearchCache:IsEnabled` | `true` | Enable/disable the search result cache. Set to `false` to disable caching entirely. |
+| `SearchCache:AbsoluteExpirationSeconds` | `120` | Cache entry TTL in seconds (2 minutes). |
+| `SearchCache:MaxEntries` | `1000` | Maximum number of cached search result pages. |
 | `Cors:AllowedOrigins` | `*` | Comma-separated allowed origins. Set to specific URL in production to enable cookie CORS. |
 
 ---
@@ -806,6 +899,25 @@ All settings can be overridden via environment variables using the standard `__`
 | `GET /health/ready` | Readiness — can the app serve traffic? | `200 OK` (all checks pass) or `503` (any check fails) |
 
 Readiness checks: **database** connectivity and **file storage** reachability. Used by Docker `HEALTHCHECK` and Azure App Service health probes.
+
+---
+
+## Design Decisions
+
+Key architectural and technology choices are documented as **Architecture Decision Records (ADRs)** in [`docs/decisions/`](docs/decisions/). Each record explains what was decided, why, what alternatives were rejected, and when the decision should be revisited.
+
+| # | Decision |
+|---|---|
+| [ADR-001](docs/decisions/001-monolith-first.md) | Why monolith-first instead of microservices |
+| [ADR-002](docs/decisions/002-transactional-queue.md) | Why a transactional DB queue instead of Kafka / RabbitMQ |
+| [ADR-003](docs/decisions/003-search-fallback-chain.md) | Why the search fallback chain (Hybrid → Vector → FTS → In-Memory) |
+| [ADR-004](docs/decisions/004-result-type-error-handling.md) | Why `Result<T>` instead of exceptions for expected failures |
+| [ADR-005](docs/decisions/005-chunk-level-embeddings.md) | Why chunk-level embeddings instead of document-level |
+| [ADR-006](docs/decisions/006-jwt-cookie-token-split.md) | Why JWT in `sessionStorage` + refresh token in httpOnly cookie |
+| [ADR-007](docs/decisions/007-postgresql-for-everything.md) | Why PostgreSQL for queue, vector search, and full-text search |
+| [ADR-008](docs/decisions/008-pgvector-vs-elasticsearch.md) | Why PostgreSQL + pgvector instead of Elasticsearch |
+| [ADR-009](docs/decisions/009-background-worker-vs-inline.md) | Why background worker instead of inline processing |
+| [ADR-010](docs/decisions/010-embedding-batching.md) | How embedding batching reduces HTTP round-trips from O(n) to O(1) |
 
 ---
 
@@ -834,9 +946,12 @@ DocVault/
 │   │   ├── Email/                 # LogEmailService (swap for real SMTP)
 │   │   ├── Embeddings/            # OpenAiEmbeddingProvider, FakeEmbeddingProvider
 │   │   ├── Persistence/           # EF Core DbContext, repositories, migrations
+│   │   │   ├── Configurations/    # DocumentConfiguration, DocumentChunkConfiguration, …
+│   │   │   ├── Migrations/        # EF Core migrations (including AddDocumentChunks)
+│   │   │   └── Repositories/      # EfDocumentRepository, EfDocumentChunkRepository, search strategies
 │   │   ├── Realtime/              # DocumentStatusBroadcaster (SSE)
 │   │   ├── Storage/               # LocalFileStorage, AzureBlobFileStorage
-│   │   ├── Text/                  # CompositeTextExtractor + format extractors
+│   │   ├── Text/                  # CompositeTextExtractor + format extractors + SimpleTextChunker
 │   │   └── Qa/                    # OpenAiQuestionAnsweringService
 │   └── DocVault.Shared/           # Cross-cutting utilities placeholder
 ├── tests/
@@ -884,4 +999,5 @@ Production secrets required in GitHub Actions environment:
 - [System Design](docs/system-design.md)
 - [API Reference](docs/api.md)
 - [Data Model](docs/data-model.md)
+- [Contributing & Development Guide](docs/contributing.md)
 - [Production Readiness Plan](docs/production-readiness-plan.md)
